@@ -234,11 +234,14 @@ function planRecord(state, person, key, source) {
     }
   });
   const residual = residualOf(block);
-  if (residual !== 0) {
-    planned.push({ envelope: RESIDUAL_ENVELOPE, amount: residual, label: '残（特別費用貯金）' });
-  }
   /* 立て替え精算は月収の残からのみ（ボーナスからは引かない） */
   const advanceTotal = source === 'monthly' ? advanceTotalFor(state, person, key) : 0;
+  /* 残¥0でも精算がある月（や他に記録対象が無い月）は記録する。
+     ¥0の残記録が「記録済み」の印になり、reconcileAdvances が
+     差し引きを実行できる（無いと精算が永久に走らない）。 */
+  if (residual !== 0 || advanceTotal !== 0 || planned.length === 0) {
+    planned.push({ envelope: RESIDUAL_ENVELOPE, amount: residual, label: '残（特別費用貯金）' });
+  }
   return {
     planned: planned, skipped: skipped, residual: residual,
     takeHome: num(block.takeHome), advanceTotal: advanceTotal,
@@ -790,7 +793,8 @@ function bonusHtml() {
 function historyHtml() {
   const filter = ui.historyFilter;
   const records = state.savings.records.filter(function (r) {
-    return !filter || r.envelope === filter;
+    /* ¥0の残記録は精算のための「記録済み」の印なので履歴には出さない */
+    return num(r.amount) !== 0 && (!filter || r.envelope === filter);
   }).slice().sort(function (x, y) {
     return (x.recordedAt || '') < (y.recordedAt || '') ? 1 : -1;
   });
@@ -889,7 +893,8 @@ function savingsHtml() {
           }).join('') +
         '</select></div>' +
       '<input class="text-input" name="memo" placeholder="メモ（例：繰り越し）">' +
-      '<input class="amount-input" type="number" inputmode="numeric" name="amount" placeholder="金額" required>' +
+      /* マイナス入力（出す）用。numeric キーパッドには − キーが無いので text にする */
+      '<input class="amount-input" type="number" inputmode="text" name="amount" placeholder="金額" required>' +
       '<button class="btn small" type="submit">記録する</button>' +
     '</form>' +
   '</div>' +
@@ -1137,16 +1142,30 @@ function onClick(ev) {
     if (plan.takeHome <= 0) { toast('先に手取りを入力してね'); return; }
     if (!plan.planned.length) { toast('記録できる貯金がありません'); return; }
     const summary = savingsSummary(ui.person, ui.month, scope);
-    const lines = summary.rows.map(function (r) {
-      return '・' + r.name + ' ' + fmtAmount(r.amount);
+    const lines = [];
+    let formulaShown = false;
+    summary.rows.forEach(function (r) {
+      if (plan.advanceTotal && r.name === RESIDUAL_ENVELOPE) {
+        /* 特別費用貯金の行は差し引き後の額なので、計算式として出す
+           （最終額と立て替え分を並べると二重に引くように見える） */
+        lines.push('・残 ' + fmtAmount(plan.residual));
+        lines.push('・立て替え分（' + parseMonth(ui.month).m + '月精算分） −' +
+          yen(plan.advanceTotal));
+        lines.push('・特別費用貯金 ' + fmtAmount(plan.netResidual));
+        formulaShown = true;
+      } else {
+        lines.push('・' + r.name + ' ' + fmtAmount(r.amount));
+      }
     });
+    if (plan.advanceTotal && !formulaShown) {
+      lines.push('・残 ' + fmtAmount(plan.residual));
+      lines.push('・立て替え分（' + parseMonth(ui.month).m + '月精算分） −' +
+        yen(plan.advanceTotal));
+      lines.push('・特別費用貯金 ' + fmtAmount(plan.netResidual));
+    }
     plan.planned.forEach(function (p) {
       if (p.envelope === null) lines.push('・ボーナスお小遣い ' + yen(p.amount));
     });
-    if (plan.advanceTotal) {
-      lines.push('・立て替え分（' + parseMonth(ui.month).m + '月精算分） −' +
-        yen(plan.advanceTotal));
-    }
     let msg = PERSONS[ui.person].label + ' の' + (scope === 'bonus' ? 'ボーナス' : '月収') +
       'を貯金に記録します。\n\n' + lines.join('\n');
     if (plan.skipped.length) {
