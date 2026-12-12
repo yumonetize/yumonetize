@@ -40,6 +40,16 @@ function yen(n) {
   const v = Math.round(Number(n) || 0);
   return '¥' + v.toLocaleString('ja-JP');
 }
+/* 負数は −¥1,000 形式（¥-1,000 にしない） */
+function fmtAmount(n) {
+  const v = Math.round(Number(n) || 0);
+  return (v < 0 ? '−¥' : '¥') + Math.abs(v).toLocaleString('ja-JP');
+}
+/* 履歴用：符号付き +¥1,000 / −¥1,000 */
+function signedYen(n) {
+  const v = Math.round(Number(n) || 0);
+  return (v < 0 ? '−¥' : '+¥') + Math.abs(v).toLocaleString('ja-JP');
+}
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -147,7 +157,8 @@ function seedState() {
       yuka: { spending: [] },
       yuma: { spending: [] }
     },
-    advances: []
+    advances: [],
+    advanceTidy: {}   /* 精算月 -> true（片付けチェック済み） */
   };
   state.months[currentMonthKey()] = emptyMonth();
   return state;
@@ -226,7 +237,13 @@ function planRecord(state, person, key, source) {
   if (residual !== 0) {
     planned.push({ envelope: RESIDUAL_ENVELOPE, amount: residual, label: '残（特別費用貯金）' });
   }
-  return { planned: planned, skipped: skipped, residual: residual, takeHome: num(block.takeHome) };
+  /* 立て替え精算は月収の残からのみ（ボーナスからは引かない） */
+  const advanceTotal = source === 'monthly' ? advanceTotalFor(state, person, key) : 0;
+  return {
+    planned: planned, skipped: skipped, residual: residual,
+    takeHome: num(block.takeHome), advanceTotal: advanceTotal,
+    netResidual: residual - advanceTotal
+  };
 }
 /* 記録を実行（同じ person/month/source の旧記録は置き換え＝二重計上しない） */
 function applyRecord(state, person, key, source) {
@@ -245,9 +262,14 @@ function applyRecord(state, person, key, source) {
       envelope: p.envelope,          /* null = ボーナスお小遣い枠 */
       amount: p.amount,
       label: p.label,
+      memo: source === 'bonus'
+        ? bonusRoundLabel(key) + '（' + PERSONS[person].label + '）'
+        : monthLabel(key) + '分（' + PERSONS[person].label + '）',
       recordedAt: new Date().toISOString()
     });
   });
+  /* 月収を記録したら、その月精算分の立て替えを本人の残から差し引く */
+  if (source === 'monthly') reconcileAdvances(state);
   return plan;
 }
 function hasRecorded(state, person, key, source) {
@@ -295,6 +317,110 @@ function compareText(current, base) {
   return sign + yen(diff).replace('¥', '¥') + '（' + sign + pct + '%）';
 }
 
+/* ================= 立て替え精算 =================
+   精算月（初期値は払った月の翌月）の月収を記録したとき、本人の残から
+   特別費用貯金へ差し引く。残で足りなければ残高を切り崩す（マイナス可）。
+   ボーナスからは引かない。差し引き待ちの繰り越しはしない。 */
+function defaultSettleMonth(dateStr) {
+  const m = String(dateStr || todayStr()).slice(0, 7);
+  return shiftMonth(/^\d{4}-\d{2}$/.test(m) ? m : currentMonthKey(), 1);
+}
+function advancesFor(state, person, settleMonth) {
+  return state.advances.filter(function (a) {
+    return a.person === person && a.settleMonth === settleMonth;
+  });
+}
+function advanceTotalFor(state, person, settleMonth) {
+  return advancesFor(state, person, settleMonth).reduce(function (s, a) {
+    return s + num(a.amount);
+  }, 0);
+}
+function advanceDeductionRecord(state, advanceId) {
+  return state.savings.records.find(function (r) {
+    return r.key === 'advance|' + advanceId;
+  }) || null;
+}
+/* 精算状態を現在の記録状況に合わせる。
+   精算月の月収が記録済みなら差し引き、未記録なら差し引きを取り消す。
+   追加・精算月変更・月収記録のたびに呼ぶ（何度呼んでも二重に引かない）。 */
+function reconcileAdvances(state) {
+  let changed = false;
+  state.advances.forEach(function (a) {
+    if (a.legacySettled) return;   /* 旧仕様で精算済みにした分は触らない */
+    const shouldDeduct = hasRecorded(state, a.person, a.settleMonth, 'monthly');
+    if (shouldDeduct && !a.deducted) {
+      if (!advanceDeductionRecord(state, a.id)) {
+        state.savings.records.push({
+          id: uid(),
+          key: 'advance|' + a.id,
+          person: a.person,
+          month: a.settleMonth,
+          source: 'advance',
+          envelope: RESIDUAL_ENVELOPE,
+          amount: -num(a.amount),
+          label: '立て替え精算',
+          memo: '立て替え精算（' + parseMonth(a.settleMonth).m + '月精算分）：' +
+            (a.memo || '立て替え') + '（' + PERSONS[a.person].label + 'へ返金）',
+          recordedAt: new Date().toISOString()
+        });
+      }
+      a.deducted = true;
+      changed = true;
+    } else if (!shouldDeduct && a.deducted) {
+      state.savings.records = state.savings.records.filter(function (r) {
+        return r.key !== 'advance|' + a.id;
+      });
+      a.deducted = false;
+      changed = true;
+    }
+  });
+  return changed;
+}
+/* 月グループのまとめて削除。記録だけ消し、差し引き済みの貯金はそのまま。 */
+function deleteAdvanceGroup(state, settleMonth) {
+  state.advances = state.advances.filter(function (a) {
+    return a.settleMonth !== settleMonth;
+  });
+  if (state.advanceTidy) delete state.advanceTidy[settleMonth];
+}
+/* 旧データの不足フィールドを読み込み時に補う（既存データは消さない） */
+function normalizeState(state) {
+  if (!state.months) state.months = {};
+  if (!state.savings) state.savings = { envelopes: [], records: [] };
+  if (!state.savings.envelopes) state.savings.envelopes = [];
+  if (!state.savings.records) state.savings.records = [];
+  if (!state.bonusWallet) state.bonusWallet = { yuka: { spending: [] }, yuma: { spending: [] } };
+  if (!state.advances) state.advances = [];
+  if (!state.advanceTidy) state.advanceTidy = {};
+  state.advances.forEach(function (a) {
+    if (!a.settleMonth) a.settleMonth = defaultSettleMonth(a.date);
+    if (typeof a.deducted !== 'boolean') {
+      /* 旧仕様の「精算済みチェック」は既に精算済みとして扱い、差し引かない */
+      a.deducted = !!a.settled;
+      if (a.settled) a.legacySettled = true;
+    }
+  });
+  return state;
+}
+/* 履歴メモ（旧記録はフィールドから組み立てる） */
+function recordMemo(r) {
+  if (r.memo) return r.memo;
+  if (r.source === 'bonus') {
+    return bonusRoundLabel(r.month) + '（' + (PERSONS[r.person] ? PERSONS[r.person].label : '') + '）';
+  }
+  if (r.source === 'monthly') {
+    return monthLabel(r.month) + '分（' + (PERSONS[r.person] ? PERSONS[r.person].label : '') + '）';
+  }
+  return r.label || '';
+}
+function recordDateLabel(r) {
+  const d = r.date || (r.recordedAt ? r.recordedAt.slice(0, 10) : '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    return Number(d.slice(5, 7)) + '/' + Number(d.slice(8, 10));
+  }
+  return monthLabel(r.month);
+}
+
 /* ================= UI 状態 ================= */
 const ui = {
   tab: 'income',
@@ -303,7 +429,10 @@ const ui = {
   selectedDay: null,      /* お小遣いカレンダーで選んだ日（YYYY-MM-DD） */
   user: null,
   demo: false,
-  ready: false
+  ready: false,
+  advanceFold: {},        /* 精算月 -> 折りたたみ状態（未設定は自動判定） */
+  historyFilter: null,    /* 貯金履歴の絞り込み枠名（null = すべて） */
+  historyFold: {}         /* 履歴の月 -> 折りたたみ状態（未設定は自動判定） */
 };
 let state = null;
 
@@ -311,9 +440,9 @@ const TABS = [
   { id: 'income', label: '月収', icon: '<circle cx="12" cy="8" r="3.2"/><path d="M5 20c1.2-3.4 3.8-5 7-5s5.8 1.6 7 5"/>' },
   { id: 'allowance', label: 'お小遣い', icon: '<rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/>' },
   { id: 'bonus', label: 'ボーナス', icon: '<path d="M12 3l2.2 4.6L19 8.3l-3.5 3.4.8 4.8L12 14.3l-4.3 2.2.8-4.8L5 8.3l4.8-.7z"/>' },
+  { id: 'advances', label: '立て替え', icon: '<path d="M7 4h11v16l-2.5-1.8L13 20l-2.5-1.8L8 20l-2.5-1.8L3 20V6z" transform="translate(2 0)"/>' },
   { id: 'savings', label: '貯金', icon: '<path d="M4 10a8 6 0 0 1 16 0 8 6 0 0 1-16 0z"/><path d="M12 4v3M9 20h6"/>' },
-  { id: 'living', label: '生活費', icon: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/>' },
-  { id: 'advances', label: '立て替え', icon: '<path d="M7 4h11v16l-2.5-1.8L13 20l-2.5-1.8L8 20l-2.5-1.8L3 20V6z" transform="translate(2 0)"/>' }
+  { id: 'living', label: '生活費', icon: '<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/>' }
 ];
 const MONTH_TABS = ['income', 'allowance', 'living'];
 const PERSON_TABS = ['income', 'allowance', 'bonus'];
@@ -420,9 +549,86 @@ function itemsHtml(items, scope) {
 }
 
 /* ================= 描画：月収 ================= */
+/* 貯金欄の最終額（枠ごと）。記録済みは実際の記録から、未記録は計画から */
+function savingsSummary(person, key, scope) {
+  const recorded = hasRecorded(state, person, key, scope);
+  const totals = {};   /* 枠名 -> 金額 */
+  const order = [];
+  function add(name, amount) {
+    if (!(name in totals)) { totals[name] = 0; order.push(name); }
+    totals[name] += amount;
+  }
+  let residual;
+  let advanceTotal = 0;
+  if (recorded) {
+    const recKey = person + '|' + key + '|' + scope;
+    residual = 0;
+    state.savings.records.forEach(function (r) {
+      if (r.key === recKey && r.envelope !== null) {
+        add(r.envelope, num(r.amount));
+        if (r.label === '残（特別費用貯金）') residual = num(r.amount);
+      }
+    });
+    if (scope === 'monthly') {
+      state.savings.records.forEach(function (r) {
+        if (r.source === 'advance' && r.person === person && r.month === key) {
+          advanceTotal += -num(r.amount);
+        }
+      });
+      if (advanceTotal !== 0) add(RESIDUAL_ENVELOPE, -advanceTotal);
+    }
+  } else {
+    const plan = planRecord(state, person, key, scope);
+    residual = plan.residual;
+    advanceTotal = plan.advanceTotal;
+    plan.planned.forEach(function (p) {
+      if (p.envelope !== null) add(p.envelope, p.amount);
+    });
+    if (advanceTotal !== 0) add(RESIDUAL_ENVELOPE, -advanceTotal);
+  }
+  /* 特別費用貯金は最後に */
+  const names = order.filter(function (n) { return n !== RESIDUAL_ENVELOPE; });
+  if (RESIDUAL_ENVELOPE in totals) names.push(RESIDUAL_ENVELOPE);
+  return {
+    recorded: recorded,
+    residual: residual,
+    advanceTotal: advanceTotal,
+    rows: names.map(function (n) { return { name: n, amount: totals[n] }; })
+  };
+}
 function incomeBlockHtml(block, scope, title) {
-  const residual = residualOf(block);
-  const recorded = hasRecorded(state, ui.person, ui.month, scope);
+  const summary = savingsSummary(ui.person, ui.month, scope);
+  const residual = summary.residual;
+  const advanceTotal = summary.advanceTotal;
+  const showFormula = scope === 'monthly' && advanceTotal !== 0;
+  const net = residual - advanceTotal;
+
+  let allocHtml;
+  if (showFormula) {
+    allocHtml = '<div class="formula-box">' +
+      '<div class="formula-row"><span class="formula-label">残</span>' +
+        '<span class="formula-amount">' + fmtAmount(residual) + '</span></div>' +
+      '<div class="formula-row sub"><span class="formula-label">− 立て替え分（' +
+        parseMonth(ui.month).m + '月精算分）</span>' +
+        '<span class="formula-amount">−' + yen(advanceTotal) + '</span></div>' +
+      '<div class="formula-row total"><span class="formula-label">特別費用貯金</span>' +
+        '<span class="formula-amount' + (net < 0 ? ' negative' : '') + '">' +
+        fmtAmount(net) + '</span></div>' +
+    '</div>';
+  } else {
+    allocHtml = '<div class="residual-row"><span class="nowrap">残（特別費用貯金）</span>' +
+      '<span class="big-amount' + (residual < 0 ? ' negative' : '') + '">' +
+      fmtAmount(residual) + '</span></div>';
+  }
+  const savingsHtml = summary.rows.length
+    ? '<div class="savings-summary"><h3>貯金</h3>' +
+      summary.rows.map(function (r) {
+        return '<div class="summary-row"><span class="nowrap">' + esc(r.name) + '</span>' +
+          '<span class="summary-amount' + (r.amount < 0 ? ' negative' : '') + '">' +
+          fmtAmount(r.amount) + '</span></div>';
+      }).join('') + '</div>'
+    : '';
+
   return '<div class="card">' +
     '<h2>' + title + '</h2>' +
     '<div class="row"><div class="grow"><strong>手取り</strong></div>' +
@@ -433,13 +639,15 @@ function incomeBlockHtml(block, scope, title) {
     itemsHtml(block.items, scope) +
     '<div class="btn-row"><button class="btn secondary small" data-action="item-add" ' +
       'data-scope="' + scope + '">＋ 項目を追加</button></div>' +
-    '<div class="residual-row"><span>残（特別費用貯金）</span>' +
-      '<span class="big-amount' + (residual < 0 ? ' negative' : '') + '">' + yen(residual) + '</span></div>' +
+    allocHtml +
+    savingsHtml +
     '<label class="done-check"><input type="checkbox" data-field="done" data-scope="' + scope + '"' +
       (block.done ? ' checked' : '') + '>入力できた</label>' +
     '<div class="btn-row"><button class="btn" data-action="record-savings" data-scope="' + scope + '">' +
-      (recorded ? '貯金を記録し直す' : '貯金を記録') + '</button></div>' +
-    (recorded ? '<p class="note center">この分は記録済み。押し直すと上書きされます</p>' : '') +
+      (summary.recorded ? '貯金を記録し直す' : '貯金を記録') + '</button></div>' +
+    (summary.recorded
+      ? '<p class="recorded-mark">✓ ' + PERSONS[ui.person].label + 'の分の貯金は記録済み</p>'
+      : '') +
   '</div>';
 }
 function incomeHtml(month) {
@@ -501,7 +709,8 @@ function allowanceHtml(month) {
     calendarHtml(month, p) +
     '<h3>使った分を追加</h3>' +
     '<form class="add-form" data-form="allowance-add">' +
-      '<input type="date" name="date" value="' + defaultDate + '" required>' +
+      '<div class="field full"><label>使った日</label>' +
+        '<input type="date" name="date" value="' + defaultDate + '" required></div>' +
       '<input class="text-input" name="memo" placeholder="メモ（例：ランチ）">' +
       '<input class="amount-input" type="number" inputmode="numeric" name="amount" placeholder="金額" required>' +
       '<button class="btn small" type="submit">追加</button>' +
@@ -548,11 +757,11 @@ function bonusHtml() {
   return '<div class="card">' +
     '<div class="balance-hero"><div class="label">' + PERSONS[p].label +
       ' のボーナスお小遣い残高</div>' +
-      '<div class="value' + (balance < 0 ? ' negative' : '') + '">' + yen(balance) + '</div>' +
-      '<div class="note">月をまたいで繰り越しされます</div></div>' +
+      '<div class="value' + (balance < 0 ? ' negative' : '') + '">' + fmtAmount(balance) + '</div></div>' +
     '<h3>使った分を追加</h3>' +
     '<form class="add-form" data-form="bonus-add">' +
-      '<input type="date" name="date" value="' + todayStr() + '" required>' +
+      '<div class="field full"><label>使った日</label>' +
+        '<input type="date" name="date" value="' + todayStr() + '" required></div>' +
       '<input class="text-input" name="memo" placeholder="メモ">' +
       '<input class="amount-input" type="number" inputmode="numeric" name="amount" placeholder="金額" required>' +
       '<button class="btn small" type="submit">追加</button>' +
@@ -573,61 +782,119 @@ function bonusHtml() {
             esc(bonusRoundLabel(r.month)) + '</span>' +
             '<span class="entry-amount">+' + yen(r.amount) + '</span></div>';
         }).join('')
-      : '<p class="note">月収タブのボーナス欄で「貯金を記録」すると、ここに入ります</p>') +
+      : '<p class="note">まだ記録がありません</p>') +
   '</div>';
 }
 
 /* ================= 描画：貯金 ================= */
+function historyHtml() {
+  const filter = ui.historyFilter;
+  const records = state.savings.records.filter(function (r) {
+    return !filter || r.envelope === filter;
+  }).slice().sort(function (x, y) {
+    return (x.recordedAt || '') < (y.recordedAt || '') ? 1 : -1;
+  });
+  const chips = state.savings.envelopes.map(function (e) {
+    return '<button class="chip' + (filter === e.name ? ' active' : '') +
+      '" data-action="history-filter" data-envelope="' + esc(e.name) + '">' +
+      esc(e.name) + '</button>';
+  }).join('') +
+    '<button class="chip' + (!filter ? ' active' : '') +
+      '" data-action="history-filter" data-envelope="">すべて</button>';
+
+  if (!records.length) {
+    return '<div class="chip-row">' + chips + '</div>' +
+      '<p class="note" style="margin-top:10px">まだ記録がありません</p>';
+  }
+  /* 月ごとにグループ化（新しい月が上） */
+  const groups = {};
+  const monthOrder = [];
+  records.forEach(function (r) {
+    if (!groups[r.month]) { groups[r.month] = []; monthOrder.push(r.month); }
+    groups[r.month].push(r);
+  });
+  monthOrder.sort().reverse();
+  const cur = currentMonthKey();
+  return '<div class="chip-row">' + chips + '</div>' +
+    monthOrder.map(function (key) {
+      const rows = groups[key];
+      const net = rows.reduce(function (s, r) { return s + num(r.amount); }, 0);
+      const folded = key in ui.historyFold ? ui.historyFold[key] : key !== cur;
+      let html = '<div class="month-group">' +
+        '<button class="group-head" data-action="history-toggle" data-month="' + key + '">' +
+          '<span class="group-title">' + monthLabel(key) + '</span>' +
+          '<span class="group-total' + (net < 0 ? ' negative' : '') + '">' +
+            signedYen(net) + '</span>' +
+          '<span class="chevron">' + (folded ? '›' : '⌄') + '</span>' +
+        '</button>';
+      if (!folded) {
+        html += rows.map(function (r) {
+          const where = r.envelope === null ? 'ボーナスお小遣い' : r.envelope;
+          const tagCls = r.envelope === RESIDUAL_ENVELOPE ? 'tag-yuka'
+            : (r.person === 'yuma' ? 'tag-yuma' : 'tag-manual');
+          return '<div class="history-item">' +
+            '<div class="history-line">' +
+              '<span class="entry-date">' + esc(recordDateLabel(r)) + '</span>' +
+              (filter ? '' : '<span class="tag ' + tagCls + '">' + esc(where) + '</span>') +
+              '<span class="history-amount' + (num(r.amount) < 0 ? ' negative' : ' positive') +
+                '">' + signedYen(r.amount) + '</span>' +
+              (r.source === 'advance' ? ''
+                : '<button class="del-btn" data-action="record-delete" data-id="' + r.id +
+                  '" aria-label="削除">×</button>') +
+            '</div>' +
+            '<div class="history-memo">' + esc(recordMemo(r)) + '</div>' +
+          '</div>';
+        }).join('');
+      }
+      return html + '</div>';
+    }).join('');
+}
 function savingsHtml() {
   const total = houseSavingsTotal(state);
   const pct = Math.min(100, Math.max(0, (total / HOUSE_GOAL) * 100));
-  const records = state.savings.records.slice().sort(function (x, y) {
-    return (x.recordedAt || '') < (y.recordedAt || '') ? 1 : -1;
-  });
   return '<div class="card"><h2>家づくりの貯金</h2>' +
-    '<div class="balance-hero"><div class="value" style="color:var(--pink-deep)">' + yen(total) + '</div>' +
+    '<div class="balance-hero"><div class="value" style="color:var(--pink-deep)">' + fmtAmount(total) + '</div>' +
     '<div class="note">目標 ' + yen(HOUSE_GOAL) + ' まで あと ' + yen(Math.max(0, HOUSE_GOAL - total)) +
     '（' + pct.toFixed(1) + '%）</div></div>' +
     '<div class="goal-bar"><div style="width:' + pct + '%"></div></div>' +
-    '<p class="note center">S&amp;P500 ＋ 家用貯金 の合計です</p>' +
   '</div>' +
   '<div class="card"><h2>貯金の枠</h2>' +
     state.savings.envelopes.map(function (env) {
+      const balance = envelopeBalance(state, env.name);
       return '<div class="envelope"><div class="envelope-head"><div class="grow" style="flex:1">' +
         '<input class="name-input" data-field="envelope-name" data-id="' + env.id +
           '" value="' + esc(env.name) + '"></div>' +
-        '<button class="del-btn" data-action="envelope-delete" data-id="' + env.id + '">×</button></div>' +
-        '<div class="envelope-balance">' + yen(envelopeBalance(state, env.name)) + '</div></div>';
+        '<button class="del-btn" data-action="envelope-delete" data-id="' + env.id +
+          '" aria-label="削除">×</button></div>' +
+        '<button class="envelope-balance-btn" data-action="envelope-history" ' +
+          'data-envelope="' + esc(env.name) + '">' +
+          '<span class="envelope-balance' + (balance < 0 ? ' negative' : '') + '">' +
+            fmtAmount(balance) + '</span>' +
+          '<span class="history-link">履歴 ›</span>' +
+        '</button></div>';
     }).join('') +
     '<form class="add-form" data-form="envelope-add">' +
       '<input class="text-input" name="name" placeholder="新しい枠の名前（例：旅行貯金）" required>' +
       '<button class="btn secondary small" type="submit">＋ 枠を追加</button>' +
     '</form>' +
-    '<p class="note">月収の項目と同名の枠に「貯金を記録」で金額が入ります</p>' +
   '</div>' +
-  '<div class="card"><h2>記録の履歴</h2>' +
-    (records.length ? records.slice(0, 60).map(function (r) {
-      const who = r.person === 'manual'
-        ? '<span class="tag tag-manual">手動</span>'
-        : '<span class="tag tag-' + r.person + '">' + PERSONS[r.person].label + '</span>';
-      const where = r.envelope === null ? 'ボーナスお小遣い' : r.envelope;
-      return '<div class="history-row">' + who +
-        '<span class="entry-memo">' + esc(monthLabel(r.month)) + ' ' + esc(where) +
-        (r.label && r.label !== where ? '（' + esc(r.label) + '）' : '') + '</span>' +
-        '<span class="entry-amount">' + yen(r.amount) + '</span>' +
-        '<button class="del-btn" data-action="record-delete" data-id="' + r.id + '">×</button></div>';
-    }).join('') : '<p class="note">まだ記録がありません</p>') +
-    '<h3>手動で記録を追加</h3>' +
+  '<div class="card"><h2>枠の出し入れを記録</h2>' +
     '<form class="add-form" data-form="record-add">' +
-      '<select name="envelope" class="name-input" style="width:auto;flex:1">' +
-        state.savings.envelopes.map(function (e) {
-          return '<option value="' + esc(e.name) + '">' + esc(e.name) + '</option>';
-        }).join('') +
-      '</select>' +
+      '<div class="field full"><label>日付</label>' +
+        '<input type="date" name="date" value="' + todayStr() + '" required></div>' +
+      '<div class="field full"><label>枠</label>' +
+        '<select name="envelope" class="select-input">' +
+          state.savings.envelopes.map(function (e) {
+            return '<option value="' + esc(e.name) + '">' + esc(e.name) + '</option>';
+          }).join('') +
+        '</select></div>' +
+      '<input class="text-input" name="memo" placeholder="メモ（例：繰り越し）">' +
       '<input class="amount-input" type="number" inputmode="numeric" name="amount" placeholder="金額" required>' +
-      '<button class="btn secondary small" type="submit">追加</button>' +
+      '<button class="btn small" type="submit">記録する</button>' +
     '</form>' +
-    '<p class="note">今までの貯金の繰り越しなどに使えます</p>' +
+  '</div>' +
+  '<div class="card" id="savings-history"><h2>履歴</h2>' +
+    historyHtml() +
   '</div>';
 }
 
@@ -693,42 +960,107 @@ function livingHtml(month) {
 }
 
 /* ================= 描画：立て替え ================= */
-function advancesHtml() {
-  const list = state.advances.slice().sort(function (x, y) {
-    if (x.settled !== y.settled) return x.settled ? 1 : -1;
-    return x.date < y.date ? 1 : -1;
-  });
-  function unsettledTotal(p) {
-    return state.advances.reduce(function (s, a) {
-      return (!a.settled && a.person === p) ? s + num(a.amount) : s;
-    }, 0);
-  }
-  return '<div class="card"><h2>立て替え</h2>' +
-    '<p class="note">共有のお金から払うはずのものを、個人で立て替えた記録です</p>' +
-    '<div class="compare" style="font-size:13px;margin:8px 0">' +
-      '<span><span class="tag tag-yuka">Yuka</span> 未精算 ' + yen(unsettledTotal('yuka')) + '</span>' +
-      '<span><span class="tag tag-yuma">Yuma</span> 未精算 ' + yen(unsettledTotal('yuma')) + '</span>' +
+function settleMonthOptions(selected) {
+  const cur = currentMonthKey();
+  const keys = [];
+  for (let i = -12; i <= 18; i++) keys.push(shiftMonth(cur, i));
+  if (keys.indexOf(selected) < 0) keys.push(selected);
+  keys.sort();
+  return keys.map(function (k) {
+    return '<option value="' + k + '"' + (k === selected ? ' selected' : '') + '>' +
+      monthLabel(k) + '</option>';
+  }).join('');
+}
+function advanceGroupHtml(key, items) {
+  const tidied = !!(state.advanceTidy && state.advanceTidy[key]);
+  const completed = items.every(function (a) { return a.deducted; });
+  const folded = key in ui.advanceFold ? ui.advanceFold[key] : (completed || tidied);
+  const total = items.reduce(function (s, a) { return s + num(a.amount); }, 0);
+  const chips = ['yuka', 'yuma'].filter(function (p) {
+    return items.some(function (a) { return a.person === p; });
+  }).map(function (p) {
+    return '<span class="tag tag-' + p + '">' + PERSONS[p].label + ' ' +
+      yen(advanceTotalFor(state, p, key)) + '</span>';
+  }).join('');
+
+  let html = '<div class="month-group' + (tidied ? ' tidied' : '') + '">' +
+    '<div class="group-head-row">' +
+      '<input type="checkbox" class="tidy-check" data-field="advance-tidy" ' +
+        'data-month="' + key + '"' + (tidied ? ' checked' : '') +
+        ' aria-label="片付けチェック">' +
+      '<button class="group-head" data-action="advance-toggle" data-month="' + key + '">' +
+        '<span class="group-title strike">' + monthLabel(key) + '精算' +
+          (completed && !tidied ? ' <span class="done-badge">完了</span>' : '') + '</span>' +
+        '<span class="group-total strike">' + yen(total) + '</span>' +
+        '<span class="chevron">' + (folded ? '›' : '⌄') + '</span>' +
+      '</button>' +
     '</div>' +
+    '<div class="chip-row strike">' + chips + '</div>';
+
+  if (!folded) {
+    html += items.slice().sort(function (x, y) {
+      return x.date < y.date ? -1 : 1;
+    }).map(function (a) {
+      const d = /^\d{4}-\d{2}-\d{2}$/.test(a.date || '')
+        ? Number(a.date.slice(5, 7)) + '/' + Number(a.date.slice(8, 10)) : a.date;
+      return '<div class="advance-item">' +
+        '<div class="advance-line">' +
+          '<span class="advance-memo strike">' + esc(a.memo || '（メモなし）') + '</span>' +
+          '<span class="entry-amount strike">' + yen(a.amount) + '</span>' +
+          '<button class="del-btn" data-action="advance-delete" data-id="' + a.id +
+            '" aria-label="削除">×</button>' +
+        '</div>' +
+        '<div class="advance-sub">' +
+          '<span class="tag tag-' + a.person + '">' + PERSONS[a.person].label + '</span>' +
+          '<span class="entry-date">' + esc(d) + '</span>' +
+          (a.deducted ? '<span class="done-badge">精算済み</span>' : '') +
+          '<span class="settle-select"><label>精算月</label>' +
+            '<select class="select-input small" data-field="advance-settle-month" ' +
+              'data-id="' + a.id + '">' + settleMonthOptions(a.settleMonth) + '</select>' +
+          '</span>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+  html += '<div class="group-delete-row">' +
+    '<button class="btn secondary small danger" data-action="advance-group-delete" ' +
+      'data-month="' + key + '">この月をまとめて削除</button></div>';
+  return html + '</div>';
+}
+function advancesHtml() {
+  const groups = {};
+  state.advances.forEach(function (a) {
+    if (!groups[a.settleMonth]) groups[a.settleMonth] = [];
+    groups[a.settleMonth].push(a);
+  });
+  const keys = Object.keys(groups).sort(function (x, y) {
+    const tx = state.advanceTidy && state.advanceTidy[x] ? 1 : 0;
+    const ty = state.advanceTidy && state.advanceTidy[y] ? 1 : 0;
+    if (tx !== ty) return tx - ty;
+    return x < y ? -1 : 1;
+  });
+  return '<div class="card"><h2>立て替えを追加</h2>' +
     '<form class="add-form" data-form="advance-add">' +
-      '<select name="person" class="name-input" style="width:auto">' +
-        '<option value="yuka">Yuka</option><option value="yuma">Yuma</option></select>' +
-      '<input type="date" name="date" value="' + todayStr() + '" required>' +
-      '<input class="text-input" name="memo" placeholder="メモ（例：洗剤）">' +
+      '<div class="field full"><label>立て替えた人</label>' +
+        '<select name="person" class="select-input">' +
+          '<option value="yuka"' + (ui.person === 'yuka' ? ' selected' : '') + '>Yuka</option>' +
+          '<option value="yuma"' + (ui.person === 'yuma' ? ' selected' : '') + '>Yuma</option>' +
+        '</select></div>' +
+      '<div class="field full"><label>払った日</label>' +
+        '<input type="date" name="date" data-field="advance-date" value="' + todayStr() + '" required></div>' +
+      '<div class="field full"><label>精算月</label>' +
+        '<select name="settleMonth" class="select-input">' +
+          settleMonthOptions(defaultSettleMonth(todayStr())) + '</select></div>' +
+      '<input class="text-input" name="memo" placeholder="内容（例：日用品）">' +
       '<input class="amount-input" type="number" inputmode="numeric" name="amount" placeholder="金額" required>' +
-      '<button class="btn small" type="submit">追加</button>' +
+      '<button class="btn small" type="submit">追加する</button>' +
     '</form>' +
-    (list.length ? list.map(function (a) {
-      return '<div class="advance-row' + (a.settled ? ' settled' : '') + '">' +
-        '<input type="checkbox" class="advance-check ' + a.person + '" data-field="advance-settled" ' +
-          'data-id="' + a.id + '"' + (a.settled ? ' checked' : '') + '>' +
-        '<span class="tag tag-' + a.person + '">' + PERSONS[a.person].label + '</span>' +
-        '<span class="entry-memo">' + esc(a.memo || '（メモなし）') +
-          '<span class="note"> ' + esc(a.date) + '</span></span>' +
-        '<span class="entry-amount">' + yen(a.amount) + '</span>' +
-        '<button class="del-btn" data-action="advance-delete" data-id="' + a.id + '">×</button></div>';
-    }).join('') : '<p class="note" style="margin-top:10px">立て替えはありません</p>') +
-    '<p class="note">精算したらチェックを入れてね</p>' +
-  '</div>';
+  '</div>' +
+  (keys.length
+    ? '<div class="card">' + keys.map(function (k) {
+        return advanceGroupHtml(k, groups[k]);
+      }).join('') + '</div>'
+    : '<div class="card"><p class="note">立て替えはありません</p></div>');
 }
 
 /* ================= 保存・同期 ================= */
@@ -804,9 +1136,17 @@ function onClick(ev) {
     const plan = planRecord(state, ui.person, ui.month, scope);
     if (plan.takeHome <= 0) { toast('先に手取りを入力してね'); return; }
     if (!plan.planned.length) { toast('記録できる貯金がありません'); return; }
-    const lines = plan.planned.map(function (p) {
-      return '・' + (p.envelope === null ? 'ボーナスお小遣い' : p.envelope) + ' ' + yen(p.amount);
+    const summary = savingsSummary(ui.person, ui.month, scope);
+    const lines = summary.rows.map(function (r) {
+      return '・' + r.name + ' ' + fmtAmount(r.amount);
     });
+    plan.planned.forEach(function (p) {
+      if (p.envelope === null) lines.push('・ボーナスお小遣い ' + yen(p.amount));
+    });
+    if (plan.advanceTotal) {
+      lines.push('・立て替え分（' + parseMonth(ui.month).m + '月精算分） −' +
+        yen(plan.advanceTotal));
+    }
     let msg = PERSONS[ui.person].label + ' の' + (scope === 'bonus' ? 'ボーナス' : '月収') +
       'を貯金に記録します。\n\n' + lines.join('\n');
     if (plan.skipped.length) {
@@ -902,9 +1242,47 @@ function onClick(ev) {
   }
   if (action === 'advance-delete') {
     const id = btn.dataset.id;
+    /* 記録だけ消す。差し引き済みの貯金はそのまま */
     update(function () {
       state.advances = state.advances.filter(function (a) { return a.id !== id; });
     });
+    return;
+  }
+  if (action === 'advance-toggle') {
+    const key = btn.dataset.month;
+    const items = state.advances.filter(function (a) { return a.settleMonth === key; });
+    const completed = items.length && items.every(function (a) { return a.deducted; });
+    const tidied = !!(state.advanceTidy && state.advanceTidy[key]);
+    const folded = key in ui.advanceFold ? ui.advanceFold[key] : (completed || tidied);
+    ui.advanceFold[key] = !folded;
+    render();
+    return;
+  }
+  if (action === 'advance-group-delete') {
+    const key = btn.dataset.month;
+    if (!window.confirm(monthLabel(key) + '精算の立て替えをまとめて削除しますか？\n' +
+      '記録だけ消えて、精算で引いた貯金はそのままです。')) return;
+    update(function () { deleteAdvanceGroup(state, key); });
+    toast('削除しました');
+    return;
+  }
+  if (action === 'history-filter') {
+    ui.historyFilter = btn.dataset.envelope || null;
+    render();
+    return;
+  }
+  if (action === 'history-toggle') {
+    const key = btn.dataset.month;
+    const folded = key in ui.historyFold ? ui.historyFold[key] : key !== currentMonthKey();
+    ui.historyFold[key] = !folded;
+    render();
+    return;
+  }
+  if (action === 'envelope-history') {
+    ui.historyFilter = btn.dataset.envelope;
+    render();
+    const el = document.getElementById('savings-history');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     return;
   }
 }
@@ -960,11 +1338,31 @@ function onChange(ev) {
     month.living.utilities[el.dataset.kind] = num(el.value);
     persist(); render(); return;
   }
-  if (field === 'advance-settled') {
+  if (field === 'advance-settle-month') {
     const a = state.advances.find(function (x) { return x.id === el.dataset.id; });
     if (!a) return;
-    a.settled = el.checked;
+    a.settleMonth = el.value;
+    reconcileAdvances(state);
     persist(); render(); return;
+  }
+  if (field === 'advance-tidy') {
+    const key = el.dataset.month;
+    if (!state.advanceTidy) state.advanceTidy = {};
+    if (el.checked) {
+      state.advanceTidy[key] = true;
+      ui.advanceFold[key] = true;
+    } else {
+      delete state.advanceTidy[key];
+      ui.advanceFold[key] = false;
+    }
+    persist(); render(); return;
+  }
+  if (field === 'advance-date') {
+    /* 払った日を変えたら精算月の初期値（翌月）も合わせる */
+    const form = el.closest('form');
+    const sel = form && form.querySelector('[name="settleMonth"]');
+    if (sel && el.value) sel.value = defaultSettleMonth(el.value);
+    return;
   }
 }
 
@@ -1000,11 +1398,14 @@ function onSubmit(ev) {
     toast('枠を追加しました');
   } else if (kind === 'record-add') {
     if (amount === 0) { toast('金額を入力してね'); return; }
+    const date = String(fd.get('date') || todayStr());
+    const memo = String(fd.get('memo') || '').trim();
     update(function () {
       state.savings.records.push({
-        id: uid(), key: 'manual|' + uid(), person: 'manual', month: ui.month,
+        id: uid(), key: 'manual|' + uid(), person: 'manual',
+        month: date.slice(0, 7), date: date,
         source: 'manual', envelope: String(fd.get('envelope')), amount: amount,
-        label: '手動', recordedAt: new Date().toISOString()
+        label: '手動', memo: memo || '手動', recordedAt: new Date().toISOString()
       });
     });
     toast('記録しました');
@@ -1013,8 +1414,12 @@ function onSubmit(ev) {
     update(function () {
       state.advances.push({
         id: uid(), person: fd.get('person'), date: fd.get('date'),
-        memo: String(fd.get('memo') || '').trim(), amount: amount, settled: false
+        memo: String(fd.get('memo') || '').trim(), amount: amount,
+        settleMonth: String(fd.get('settleMonth') || defaultSettleMonth(fd.get('date'))),
+        deducted: false
       });
+      /* 精算月の月収が記録済みなら、その場で差し引く */
+      reconcileAdvances(state);
     });
     toast('追加しました');
   }
@@ -1082,9 +1487,11 @@ function subscribe() {
     const editing = document.activeElement &&
       /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
     if (editing && ui.ready) { pendingRemote = remote; return; }
-    state = remote;
+    state = normalizeState(remote);
     lastSavedJson = remoteJson;
     ui.ready = true;
+    /* 旧データの補完・精算状態の整合で変わったら保存し直す */
+    if (reconcileAdvances(state) || JSON.stringify(state) !== remoteJson) persist();
     render();
   }, function (err) {
     console.error(err);
@@ -1141,7 +1548,7 @@ function demoSeed() {
   m.living.expenses[2].amount = 98000;
   s.advances.push({
     id: uid(), person: 'yuma', date: todayStr(), memo: '洗剤とティッシュ',
-    amount: 1480, settled: false
+    amount: 1480, settleMonth: defaultSettleMonth(todayStr()), deducted: false
   });
   return s;
 }
@@ -1154,6 +1561,8 @@ function initDemo() {
   } catch (e) {
     state = demoSeed();
   }
+  state = normalizeState(state);
+  reconcileAdvances(state);
   ui.ready = true;
   render();
 }
@@ -1165,9 +1574,10 @@ function init() {
   document.addEventListener('submit', onSubmit);
   document.addEventListener('focusout', function () {
     if (pendingRemote) {
-      state = pendingRemote;
+      state = normalizeState(pendingRemote);
       pendingRemote = null;
       lastSavedJson = JSON.stringify(state);
+      if (reconcileAdvances(state)) persist();
       render();
     }
   });
@@ -1198,6 +1608,13 @@ if (typeof module !== 'undefined' && module.exports) {
     envelopeBalance: envelopeBalance, houseSavingsTotal: houseSavingsTotal,
     bonusBalance: bonusBalance, allowanceUsed: allowanceUsed,
     utilityValue: utilityValue, shiftMonth: shiftMonth, isBonusMonth: isBonusMonth,
-    demoSeed: demoSeed
+    demoSeed: demoSeed, normalizeState: normalizeState,
+    reconcileAdvances: reconcileAdvances, advancesFor: advancesFor,
+    advanceTotalFor: advanceTotalFor, deleteAdvanceGroup: deleteAdvanceGroup,
+    defaultSettleMonth: defaultSettleMonth, savingsSummary: savingsSummary,
+    fmtAmount: fmtAmount, signedYen: signedYen,
+    _ui: ui,
+    _setState: function (s) { state = s; },
+    _incomeHtml: incomeHtml, _advancesHtml: advancesHtml, _savingsHtml: savingsHtml
   };
 }
